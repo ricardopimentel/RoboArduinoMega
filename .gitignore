@@ -1,0 +1,7 @@
+# Proxy reverso local com credenciais (token DuckDNS) e logs
+caddy/
+
+# Dados locais e arquivos temporários
+data/
+tmp/
+*.log

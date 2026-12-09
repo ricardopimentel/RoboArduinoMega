@@ -100,7 +100,7 @@ void myNoTone() {
 // LIMIARES CONFIGURÁVEIS (Valor padrão inicial, salvos no NVS)
 int limiarBrincar = 130;  // Som baixo / voz normal / fala (0-4095)
 int limiarSusto = 700;    // Som forte / grito / palma alta (0-4095)
-int limiarLuzBaixo = 10;
+int limiarLuzBaixo = 5;
 int limiarLuzAlto = 80;
 float limiarTempBaixo = 25.0;
 float limiarTempAlto = 29.0;
@@ -2265,12 +2265,8 @@ void enviarEstadoPorEspNow() {
   estadoParaEnvio.animacaoDance = animacaoDance;
   estadoParaEnvio.valorDado = (uint8_t)valorDado;
   
-  if (tempoFimFala > 0 && millis() < tempoFimFala) {
-    strncpy(estadoParaEnvio.fala, textoFala.c_str(), sizeof(estadoParaEnvio.fala));
-    estadoParaEnvio.fala[sizeof(estadoParaEnvio.fala) - 1] = '\0';
-  } else {
-    estadoParaEnvio.fala[0] = '\0';
-  }
+  // As falas do corpo nao sao sincronizadas para a cabeca (apenas sensores)
+  estadoParaEnvio.fala[0] = '\0';
   
   // Copia os dados de RFID pendentes para transmissão e consome o evento
   estadoParaEnvio.rfidLido = rfidLidoPendente;
@@ -2793,7 +2789,14 @@ void desenharTelaFace(int xOffset) {
     }
     
     // 1. DESENHO DOS OLHOS
-    if (tipoReacaoOciosa == 6) { // Bocejo
+    if (petDormindo) {
+      tipoReacaoOciosa = 0;
+      tempoFimReacaoOciosa = 0;
+      // Olhos fechados serenos de sono (fenda fina de 3px)
+      drawEye(eyeLx + xOffset, eyeLy, eyeLw, eyeLh, eyeRadius);
+      drawEye(eyeRx + xOffset, eyeRy, eyeRw, eyeRh, eyeRadius);
+    }
+    else if (tipoReacaoOciosa == 6) { // Bocejo
       u8g2.drawLine((int)eyeLx - 8 + xOffset + tremorX, (int)eyeLy + tremorY, (int)eyeLx + 8 + xOffset + tremorX, (int)eyeLy + tremorY);
       u8g2.drawLine((int)eyeRx - 8 + xOffset + tremorX, (int)eyeRy + tremorY, (int)eyeRx + 8 + xOffset + tremorX, (int)eyeRy + tremorY);
     }
@@ -2935,7 +2938,7 @@ void desenharTelaFace(int xOffset) {
       }
       
       // Sobrancelhas / pálpebras baseadas na personalidade e humor (oculta o corte no auge da piscada para fechar limpo)
-      if ((personalidade == PERSONALIDADE_SARCASTICA || humorAtual == HUMOR_ENTEDIADO) && !estaPiscando) {
+      if (!petDormindo && (personalidade == PERSONALIDADE_SARCASTICA || humorAtual == HUMOR_ENTEDIADO) && !estaPiscando) {
         // Corta metade superior dos olhos para cara de tédio
         u8g2.setDrawColor(0);
         u8g2.drawBox((int)(eyeLx - eyeLw/2.0 - 2) + xOffset + tremorX, (int)(eyeLy - eyeLh/2.0 - 1) + tremorY, (int)(eyeLw + 4), (int)(eyeLh * 0.45));
@@ -3007,7 +3010,11 @@ void desenharTelaFace(int xOffset) {
     }
     else {
       // Boca baseada no humor e personalidade
-      if (personalidade == PERSONALIDADE_SARCASTICA) {
+      if (petDormindo) {
+        // Boca serena reta dormindo
+        u8g2.drawLine((int)(61 + mouthShiftX + xOffset), (int)(50 + offsetMouthY + mouthShiftY), (int)(67 + mouthShiftX + xOffset), (int)(50 + offsetMouthY + mouthShiftY));
+      }
+      else if (personalidade == PERSONALIDADE_SARCASTICA) {
         // Boca curvada para baixo (︵) padrão da personalidade sarcástica
         u8g2.drawLine((int)(58 + mouthShiftX + xOffset + tremorX), (int)(51 + offsetMouthY + mouthShiftY + tremorY), (int)(64 + mouthShiftX + xOffset + tremorX), (int)(48 + offsetMouthY + mouthShiftY + tremorY));
         u8g2.drawLine((int)(64 + mouthShiftX + xOffset + tremorX), (int)(48 + offsetMouthY + mouthShiftY + tremorY), (int)(70 + mouthShiftX + xOffset + tremorX), (int)(51 + offsetMouthY + mouthShiftY + tremorY));
@@ -3340,10 +3347,19 @@ void loop() {
   luzPorcento = map(ldrValor, 0, 4095, 100, 0);
 
   // Calcula se o pet está dormindo (Luz baixa OU horário NTP entre 22h e 8h)
-  petDormindo = false;
-  if (luzPorcento < limiarLuzBaixo) {
-    petDormindo = true;
-  } else if (sonoAutomaticoHorario && wifiConectado) {
+  // Histerese para evitar oscilação de sono/despertar com ruído de luz
+  static bool petDormindoPorLuz = false;
+  if (!petDormindoPorLuz && luzPorcento < limiarLuzBaixo) {
+    petDormindoPorLuz = true;
+  } else if (petDormindoPorLuz && luzPorcento >= (limiarLuzBaixo + 6)) {
+    petDormindoPorLuz = false;
+  }
+  petDormindo = petDormindoPorLuz;
+  if (petDormindo) {
+    tipoReacaoOciosa = 0;
+    tempoFimReacaoOciosa = 0;
+  }
+  if (!petDormindo && sonoAutomaticoHorario && wifiConectado) {
     struct tm timeinfo;
     if (getLocalTime(&timeinfo)) {
       int hora = timeinfo.tm_hour;
@@ -4400,8 +4416,9 @@ void loop() {
     }
   } while ( u8g2.nextPage() );
 
-  // Envia o estado via ESP-NOW a cada 200ms
-  if (millis() - ultimoEnvioEspNow >= 200) {
+  // Envia dados dos sensores via ESP-NOW a cada 1000ms periodicamente, ou imediatamente em caso de eventos físicos rápidos (botão, choque ou RFID)
+  bool eventoRapidoPendente = (rfidLidoPendente || rfidAcaoPendente != 0 || choqueDetectado || digitalRead(botaoPin) == LOW);
+  if (eventoRapidoPendente || (millis() - ultimoEnvioEspNow >= 1000)) {
     enviarEstadoPorEspNow();
     ultimoEnvioEspNow = millis();
   }
